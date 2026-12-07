@@ -113,17 +113,8 @@ def is_list_paragraph(paragraph) -> bool:
     return p_pr is not None and p_pr.find(qn("w:numPr")) is not None
 
 
-def render_cell(cell) -> str:
-    """Preserve a table cell's paragraph boundaries and inline markup."""
-    paragraphs = []
-    for paragraph in cell.paragraphs:
-        if paragraph.text:
-            paragraphs.append(f'<p style="white-space: pre-wrap">{render_paragraph(paragraph)}</p>')
-    return "".join(paragraphs)
-
-
 def extract_units(docx_bytes: bytes) -> list[dict]:
-    """Extract non-empty paragraphs and table rows in their document order."""
+    """Extract non-empty paragraphs and table-cell paragraphs in document order."""
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
@@ -151,18 +142,25 @@ def extract_units(docx_bytes: bytes) -> list[dict]:
         elif isinstance(item, Table):
             table_number += 1
             for row_index, row in enumerate(item.rows, start=1):
-                cells = [f"<td>{render_cell(cell)}</td>" for cell in row.cells]
-                plain = " | ".join(cell.text.replace("\n", " ") for cell in row.cells)
-                if not plain.strip():
-                    continue
-                row_html = "<table><tbody><tr>" + "".join(cells) + "</tr></tbody></table>"
-                units.append({
-                    "source": f"Таблица {table_number}, строка {row_index}",
-                    "text": plain,
-                    "html": row_html,
-                    "heading_html": "",
-                    "role": ROLE_TEXT,
-                })
+                for cell_index, cell in enumerate(row.cells, start=1):
+                    for paragraph_index, paragraph in enumerate(cell.paragraphs, start=1):
+                        if not paragraph.text:
+                            continue
+                        content = render_paragraph(paragraph)
+                        units.append({
+                            "source": (
+                                f"Таблица {table_number}, строка {row_index}, "
+                                f"ячейка {cell_index}, абзац {paragraph_index}"
+                            ),
+                            "text": paragraph.text,
+                            "html": (
+                                f"<ul><li>{content}</li></ul>"
+                                if is_list_paragraph(paragraph)
+                                else f'<p style="white-space: pre-wrap">{content}</p>'
+                            ),
+                            "heading_html": content,
+                            "role": ROLE_TEXT,
+                        })
     return units
 
 
