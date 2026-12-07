@@ -1,4 +1,3 @@
-Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.
 from __future__ import annotations
 
 import base64
@@ -89,6 +88,35 @@ def render_paragraph(paragraph) -> str:
     return "".join(parts)
 
 
+def split_inline_html_on_breaks(value: str) -> list[str]:
+    """Turn rendered Word line breaks into paragraphs without losing inline tags."""
+    tokens = re.findall(r"</?[^>]+>|[^<]+", value)
+    paragraphs = [""]
+    open_tags = []
+    for token in tokens:
+        if token.lower() == "<br>":
+            for tag in reversed(open_tags):
+                paragraphs[-1] += f"</{tag[0]} >".replace(" ", "")
+            paragraphs.append("".join(tag[1] for tag in open_tags))
+        else:
+            paragraphs[-1] += token
+            if token.startswith("</"):
+                tag_name = re.match(r"</([a-zA-Z0-9]+)", token)
+                if tag_name and open_tags and open_tags[-1][0] == tag_name.group(1):
+                    open_tags.pop()
+            elif token.startswith("<") and not token.endswith("/>"):
+                tag_name = re.match(r"<([a-zA-Z0-9]+)", token)
+                if tag_name and tag_name.group(1).lower() not in {"br", "img", "hr"}:
+                    open_tags.append((tag_name.group(1), token))
+    return paragraphs
+
+
+def render_paragraph_tags(paragraph) -> str:
+    """Wrap each Word paragraph and each explicit line break in its own <p>."""
+    content = render_paragraph(paragraph)
+    return "\n".join(f"<p>{part}</p>" for part in split_inline_html_on_breaks(content))
+
+
 def heading_score(paragraph) -> bool:
     """Suggest likely headings; the user can correct every suggestion."""
     style_name = (paragraph.style.name if paragraph.style else "").lower()
@@ -104,6 +132,17 @@ def heading_score(paragraph) -> bool:
         return True
     # Many editorial documents use short, unstyled lines as section headings.
     return len(text) <= 70 and len(words) <= 8
+
+
+def is_formatted_heading(paragraph) -> bool:
+    """Detect explicit headings inside table fields without guessing from length."""
+    style_name = (paragraph.style.name if paragraph.style else "").lower()
+    if style_name.startswith(("heading", "заголовок")):
+        return True
+    text = (paragraph.text or "").strip()
+    if not text or len(text) > 120:
+        return False
+    return bool(paragraph.runs) and all(run.bold for run in paragraph.runs if run.text.strip())
 
 
 def is_list_paragraph(paragraph) -> bool:
@@ -135,10 +174,11 @@ def extract_units(docx_bytes: bytes) -> list[dict]:
                 "html": (
                     f"<ul><li>{render_paragraph(item)}</li></ul>"
                     if is_list_paragraph(item)
-                    else f"<p>{render_paragraph(item)}</p>"
+                    else render_paragraph_tags(item)
                 ),
                 "heading_html": render_paragraph(item),
                 "role": ROLE_HEADING if heading_score(item) else ROLE_TEXT,
+                "field_label": "",
             })
         elif isinstance(item, Table):
             table_number += 1
@@ -177,7 +217,7 @@ def extract_units(docx_bytes: bytes) -> list[dict]:
                             else:
                                 role = ROLE_HEADING if len(paragraph.text.strip()) > 55 else ROLE_LABEL
                         elif cell_index == value_index:
-                            role = ROLE_HEADING if is_long_content and heading_score(paragraph) else ROLE_TEXT
+                            role = ROLE_HEADING if is_long_content and is_formatted_heading(paragraph) else ROLE_TEXT
                         else:
                             role = ROLE_SKIP
                         units.append({
@@ -189,10 +229,11 @@ def extract_units(docx_bytes: bytes) -> list[dict]:
                             "html": (
                                 f"<ul><li>{content}</li></ul>"
                                 if is_list_paragraph(paragraph)
-                                else f"<p>{content}</p>"
+                                else render_paragraph_tags(paragraph)
                             ),
                             "heading_html": content,
                             "role": role,
+                            "field_label": label_text if cell_index == value_index else "",
                         })
     return units
 
@@ -202,29 +243,78 @@ def make_blocks(units: list[dict], roles: list[str]) -> list[dict]:
     blocks = []
     current = None
     current_has_content = False
+    active_field = ""
+    short_paragraph_count = 0
+
+    def finish_current() -> None:
+        nonlocal current, current_has_content
+        if current and current_has_content:
+            blocks.append(current)
+        current = None
+        current_has_content = False
+
     for unit, role in zip(units, roles):
         if role == ROLE_SKIP:
             continue
         if role == ROLE_HEADING:
-            if current and current_has_content:
-                blocks.append(current)
-            heading_content = unit.get("heading_html") or render_text_with_urls(unit["text"])
-            current = {"title": unit["text"], "body": [f"<h2>{heading_content}</h2>"]}
-            current_has_content = False
+            finish_current()
+            current = {"title": unit["text"], "body": []}
+            active_field = ""
             continue
-        if current is None:
-            current = {"title": "Основная информация", "body": []}
         if role == ROLE_LABEL:
-            label_html = unit.get("heading_html") or render_text_with_urls(unit["text"])
+            label = unit["text"].strip()
+            label_lower = label.lower()
+            if label_lower in {"автор", "авторство"}:
+                finish_current()
+                current = {"title": "Автор", "body": [], "kind": "author"}
+                active_field = "author"
+                continue
+            if "рекламный слоган" in label_lower:
+                finish_current()
+                current = {
+                    "title": "Рекламный слоган и краткая информация об объекте",
+                    "body": [],
+                    "kind": "slogan",
+                }
+                active_field = "slogan"
+                short_paragraph_count = 0
+                continue
+            if "краткая информация" in label_lower and current and current.get("kind") == "slogan":
+                if current.get("slogan_added"):
+                    current["body"].append("<p>&nbsp;&nbsp;&nbsp;&nbsp;</p>")
+                active_field = "short_info"
+                short_paragraph_count = 0
+                continue
+            if current and current.get("kind") in {"slogan", "author"}:
+                finish_current()
+            active_field = label
+            if current is None:
+                current = {"title": "Основная информация", "body": []}
+            label_html = unit.get("heading_html") or render_text_with_urls(label)
             current["body"].append(f"<p><strong>{label_html}</strong></p>")
+            current_has_content = True
+            continue
+
+        field_label = unit.get("field_label", "").lower()
+        if current and current.get("kind") == "slogan" and active_field == "slogan" and "рекламный слоган" in field_label:
+            content = unit.get("heading_html") or render_text_with_urls(unit["text"])
+            current["body"].append(f"<p><strong>{content}</strong></p>")
+            current["slogan_added"] = True
+        elif current and current.get("kind") == "slogan" and active_field == "short_info" and "краткая информация" in field_label:
+            if short_paragraph_count:
+                current["body"].append("<p>&nbsp;&nbsp;&nbsp;&nbsp;</p>")
+            content = unit.get("heading_html") or render_text_with_urls(unit["text"])
+            current["body"].append(f"<p>{content}</p>")
+            short_paragraph_count += 1
         else:
+            if current is None:
+                current = {"title": "Основная информация", "body": []}
             current["body"].append(unit["html"])
         current_has_content = True
-    if current and current_has_content:
-        blocks.append(current)
+    finish_current()
     # Do not show empty cards when a field label is immediately followed by a
     # more specific heading from the actual content.
-    blocks = [block for block in blocks if len(block["body"]) > 1]
+    blocks = [block for block in blocks if block["body"]]
     for index, block in enumerate(blocks, start=1):
         block["index"] = index
         safe_title = block["title"].replace("--", "- -")
@@ -270,7 +360,7 @@ if uploaded:
             st.warning("В документе не найден текст в абзацах или таблицах.")
         else:
             digest = hashlib.sha256(data).hexdigest()[:16]
-            state_key = f"review_v4_{digest}"
+            state_key = f"review_v6_{digest}"
             if state_key not in st.session_state:
                 st.session_state[state_key] = [unit["role"] for unit in units]
 
@@ -300,7 +390,7 @@ if uploaded:
                         "Источник": st.column_config.TextColumn(width="medium"),
                         "Фрагмент текста": st.column_config.TextColumn(width="large"),
                     },
-                    key=f"editor_v4_{digest}",
+                    key=f"editor_v6_{digest}",
                 )
             if "reviewed" in locals():
                 roles = reviewed["Роль"].tolist()
@@ -340,4 +430,3 @@ if uploaded:
         st.info("Проверьте, что файл является корректным документом .docx.")
 else:
     st.info("Загрузите .docx. Приложение предложит структуру, которую можно проверить перед экспортом.")
-
