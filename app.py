@@ -18,8 +18,9 @@ st.set_page_config(page_title="DOCX → HTML", page_icon="🧩", layout="wide")
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 ROLE_TEXT = "Текст"
 ROLE_HEADING = "Заголовок блока"
+ROLE_LABEL = "Подпись поля"
 ROLE_SKIP = "Пропустить"
-ROLES = [ROLE_TEXT, ROLE_HEADING, ROLE_SKIP]
+ROLES = [ROLE_TEXT, ROLE_HEADING, ROLE_LABEL, ROLE_SKIP]
 
 
 def render_text_with_urls(value: str) -> str:
@@ -134,7 +135,7 @@ def extract_units(docx_bytes: bytes) -> list[dict]:
                 "html": (
                     f"<ul><li>{render_paragraph(item)}</li></ul>"
                     if is_list_paragraph(item)
-                    else f'<p style="white-space: pre-wrap">{render_paragraph(item)}</p>'
+                    else f"<p>{render_paragraph(item)}</p>"
                 ),
                 "heading_html": render_paragraph(item),
                 "role": ROLE_HEADING if heading_score(item) else ROLE_TEXT,
@@ -142,24 +143,56 @@ def extract_units(docx_bytes: bytes) -> list[dict]:
         elif isinstance(item, Table):
             table_number += 1
             for row_index, row in enumerate(item.rows, start=1):
-                for cell_index, cell in enumerate(row.cells, start=1):
+                cell_texts = [cell.text.strip() for cell in row.cells]
+                nonempty = [i for i, text in enumerate(cell_texts) if text]
+                if not nonempty:
+                    continue
+                # Card templates commonly put field names in column 2, editorial
+                # guidance in the middle, and the filled value in the last column.
+                # Keep every cell available for review but make the likely editorial
+                # value the default and leave guidance columns out of the export.
+                value_index = len(row.cells) - 1
+                label_index = (1 if len(row.cells) > 2 else 0) if len(row.cells) > 1 else None
+                if label_index == value_index or label_index not in nonempty:
+                    label_index = None
+                label_text = cell_texts[label_index] if label_index is not None else ""
+                is_long_content = len(label_text) > 55 or bool(
+                    re.search(r"истори|биограф|информац|описани", label_text, re.IGNORECASE)
+                )
+                is_table_header = row_index == 1 and any(
+                    re.search(r"рекомендац|\bseo\b|общее|поля для заполнения", text, re.IGNORECASE)
+                    for text in cell_texts
+                )
+
+                for cell_index, cell in enumerate(row.cells):
                     for paragraph_index, paragraph in enumerate(cell.paragraphs, start=1):
                         if not paragraph.text:
                             continue
                         content = render_paragraph(paragraph)
+                        if is_table_header:
+                            role = ROLE_SKIP
+                        elif cell_index == label_index:
+                            if not cell_texts[value_index].strip():
+                                role = ROLE_SKIP
+                            else:
+                                role = ROLE_HEADING if len(paragraph.text.strip()) > 55 else ROLE_LABEL
+                        elif cell_index == value_index:
+                            role = ROLE_HEADING if is_long_content and heading_score(paragraph) else ROLE_TEXT
+                        else:
+                            role = ROLE_SKIP
                         units.append({
                             "source": (
                                 f"Таблица {table_number}, строка {row_index}, "
-                                f"ячейка {cell_index}, абзац {paragraph_index}"
+                                f"ячейка {cell_index + 1}, абзац {paragraph_index}"
                             ),
                             "text": paragraph.text,
                             "html": (
                                 f"<ul><li>{content}</li></ul>"
                                 if is_list_paragraph(paragraph)
-                                else f'<p style="white-space: pre-wrap">{content}</p>'
+                                else f"<p>{content}</p>"
                             ),
                             "heading_html": content,
-                            "role": ROLE_TEXT,
+                            "role": role,
                         })
     return units
 
@@ -168,23 +201,34 @@ def make_blocks(units: list[dict], roles: list[str]) -> list[dict]:
     """Start a new block at every confirmed heading and retain source markup."""
     blocks = []
     current = None
+    current_has_content = False
     for unit, role in zip(units, roles):
         if role == ROLE_SKIP:
             continue
         if role == ROLE_HEADING:
-            if current and current["body"]:
+            if current and current_has_content:
                 blocks.append(current)
             heading_content = unit.get("heading_html") or render_text_with_urls(unit["text"])
-            current = {"title": unit["text"], "body": [f'<h2 style="white-space: pre-wrap">{heading_content}</h2>']}
+            current = {"title": unit["text"], "body": [f"<h2>{heading_content}</h2>"]}
+            current_has_content = False
             continue
         if current is None:
-            current = {"title": "", "body": []}
-        current["body"].append(unit["html"])
-    if current and current["body"]:
+            current = {"title": "Основная информация", "body": []}
+        if role == ROLE_LABEL:
+            label_html = unit.get("heading_html") or render_text_with_urls(unit["text"])
+            current["body"].append(f"<p><strong>{label_html}</strong></p>")
+        else:
+            current["body"].append(unit["html"])
+        current_has_content = True
+    if current and current_has_content:
         blocks.append(current)
+    # Do not show empty cards when a field label is immediately followed by a
+    # more specific heading from the actual content.
+    blocks = [block for block in blocks if len(block["body"]) > 1]
     for index, block in enumerate(blocks, start=1):
         block["index"] = index
-        block["html"] = "\n".join(block["body"])
+        safe_title = block["title"].replace("--", "- -")
+        block["html"] = f"<!-- Блок: {safe_title} -->\n" + "\n".join(block["body"])
     return blocks
 
 
@@ -214,11 +258,7 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-st.markdown(
-    '<div class="hero"><h1>DOCX <span style="color:#888">→</span> HTML</h1>'
-    '<p>Преобразует абзацы и таблицы в HTML-блоки с проверкой границ и заголовков.</p></div>',
-    unsafe_allow_html=True,
-)
+st.markdown('<div class="hero"><h1>DOCX <span style="color:#888">→</span> HTML</h1><p>Преобразует документы Word в отдельные HTML-блоки.</p></div>', unsafe_allow_html=True)
 st.caption("Документ обрабатывается локально. Текст не отправляется в сторонние ИИ-сервисы.")
 uploaded = st.file_uploader("Загрузите документ Word", type=["docx"])
 
@@ -230,16 +270,9 @@ if uploaded:
             st.warning("В документе не найден текст в абзацах или таблицах.")
         else:
             digest = hashlib.sha256(data).hexdigest()[:16]
-            state_key = f"review_{digest}"
+            state_key = f"review_v4_{digest}"
             if state_key not in st.session_state:
                 st.session_state[state_key] = [unit["role"] for unit in units]
-
-            st.subheader("Проверьте структуру")
-            st.caption(
-                "Автоматические заголовки — только предложения. Измените тип фрагмента, "
-                "если он распознан неверно; исходный текст редактировать нельзя. "
-                "Строки таблиц можно целиком включить или исключить."
-            )
 
             rows = []
             for index, unit in enumerate(units):
@@ -249,33 +282,39 @@ if uploaded:
                     "Источник": unit["source"],
                     "Фрагмент текста": unit["text"],
                 })
-            reviewed = st.data_editor(
-                pd.DataFrame(rows),
-                hide_index=True,
-                use_container_width=True,
-                num_rows="fixed",
-                disabled=["№", "Источник", "Фрагмент текста"],
-                column_config={
-                    "№": st.column_config.NumberColumn(width="small"),
-                    "Роль": st.column_config.SelectboxColumn(options=ROLES, required=True, width="medium"),
-                    "Источник": st.column_config.TextColumn(width="medium"),
-                    "Фрагмент текста": st.column_config.TextColumn(width="large"),
-                },
-                key=f"editor_{digest}",
-            )
-            roles = reviewed["Роль"].tolist()
-            st.session_state[state_key] = roles
+            with st.expander("Проверить структуру и исключить лишнее", expanded=False):
+                st.caption(
+                    "Автоматические заголовки — подсказки. Исходный текст нельзя изменить. "
+                    "В таблицах поля и содержимое предлагаются отдельно; служебные колонки "
+                    "можно включить, если они нужны."
+                )
+                reviewed = st.data_editor(
+                    pd.DataFrame(rows),
+                    hide_index=True,
+                    use_container_width=True,
+                    num_rows="fixed",
+                    disabled=["№", "Источник", "Фрагмент текста"],
+                    column_config={
+                        "№": st.column_config.NumberColumn(width="small"),
+                        "Роль": st.column_config.SelectboxColumn(options=ROLES, required=True, width="medium"),
+                        "Источник": st.column_config.TextColumn(width="medium"),
+                        "Фрагмент текста": st.column_config.TextColumn(width="large"),
+                    },
+                    key=f"editor_v4_{digest}",
+                )
+            if "reviewed" in locals():
+                roles = reviewed["Роль"].tolist()
+                st.session_state[state_key] = roles
             blocks = make_blocks(units, roles)
 
             if not blocks:
                 st.warning("Все фрагменты исключены. Верните нужные строки в предпросмотре.")
             else:
-                st.success(f"Подготовлено HTML-блоков: {len(blocks)}")
                 all_html = "\n\n".join(block["html"] for block in blocks)
                 left, right = st.columns([3, 1])
                 with left:
                     st.subheader("Результат")
-                    st.caption("Текстовые значения не переписываются; заголовки исходного документа попадают в HTML.")
+                    st.caption("Исходный текст сохранён. При необходимости настройте границы блоков в проверке структуры.")
                 with right:
                     st.download_button(
                         "Скачать HTML", all_html.encode("utf-8"),
@@ -285,8 +324,11 @@ if uploaded:
                 for block in blocks:
                     title = block["title"] or "Без заголовка"
                     with st.container(border=True):
-                        st.markdown(f"**{block['index']}. {title}**")
-                        clipboard_button("Копировать блок", block["html"], f"copy-{digest}-{block['index']}")
+                        header, copy_col = st.columns([5, 1])
+                        with header:
+                            st.markdown(f"**{block['index']}. {title}**")
+                        with copy_col:
+                            clipboard_button("Копировать", block["html"], f"copy-{digest}-{block['index']}")
                         st.code(block["html"], language="html", line_numbers=False)
                 clipboard_button("Копировать всё", all_html, f"copy-all-{digest}")
                 with st.expander("Детали извлечения"):
